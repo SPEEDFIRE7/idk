@@ -4,12 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       device_repo:
-        description: "Device tree git URL"
+        description: "Device tree ZIP asset URL from GitHub Releases"
         required: true
-        default: "https://github.com/SPEEDFIRE7/idk.git"
+        default: "https://github.com/SPEEDFIRE7/idk/releases/download/device/android_device_infinix_X6528-lineage-20-fixed.zip"
       device_branch:
-        description: "Device tree branch"
-        required: true
+        description: "Unused for release ZIP; retained for workflow compatibility"
+        required: false
         default: "main"
       vendor_repo:
         description: "Optional vendor tree Git URL (leave blank when using vendor archive)"
@@ -20,7 +20,7 @@ on:
         required: true
         default: "lineage-20"
       vendor_blobs_url:
-        description: "Optional vendor_blobs.tar.gz URL if blobs are not committed in vendor repo"
+        description: "Vendor blobs TAR.GZ asset URL from GitHub Releases"
         required: false
         default: "https://github.com/SPEEDFIRE7/idk/releases/download/vendor-blobs/vendor_blobs.tar.gz"
       build_type:
@@ -71,7 +71,7 @@ jobs:
             lib32z1-dev libelf-dev liblz4-tool libncurses-dev \
             libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync \
             schedtool squashfs-tools xsltproc zip zlib1g-dev python-is-python3 \
-            openjdk-11-jdk aria2
+            openjdk-11-jdk aria2 unzip
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y libncurses5 libncurses5-dev || true
           git lfs install
           if ! command -v repo >/dev/null 2>&1; then
@@ -95,40 +95,52 @@ jobs:
           repo init -u https://github.com/LineageOS/android.git -b lineage-20.0 --git-lfs --depth=1
           repo sync -c -j16 --force-sync --no-clone-bundle --no-tags --fail-fast
 
-      - name: Clone X6528 device & vendor trees
+      - name: Download X6528 device & vendor release assets
         working-directory: ${{ env.WORK_DIR }}
+        env:
+          DEVICE_TREE_URL: ${{ inputs.device_repo }}
+          VENDOR_REPO: ${{ inputs.vendor_repo }}
+          VENDOR_BRANCH: ${{ inputs.vendor_branch }}
+          VENDOR_BLOBS_URL: ${{ inputs.vendor_blobs_url }}
         run: |
-          rm -rf device/infinix/X6528 vendor/infinix/X6528
-          DEVICE_REPO="${{ inputs.device_repo }}"
-          DEVICE_BRANCH="${{ inputs.device_branch }}"
-          VENDOR_REPO="${{ inputs.vendor_repo }}"
-          VENDOR_BRANCH="${{ inputs.vendor_branch }}"
-          VENDOR_BLOBS_URL="${{ inputs.vendor_blobs_url }}"
+          set -euo pipefail
+          mkdir -p device/infinix/X6528 vendor/infinix/X6528
 
-          test -n "$DEVICE_REPO" || { echo "::error::device_repo is empty"; exit 1; }
-          git clone --depth=1 -b "$DEVICE_BRANCH" "$DEVICE_REPO" device/infinix/X6528
+          test -n "$DEVICE_TREE_URL" || { echo "::error::Device tree release URL is empty"; exit 1; }
+          curl -fL --retry 5 --retry-delay 3 "$DEVICE_TREE_URL" -o /tmp/x6528-device.zip
+          unzip -q /tmp/x6528-device.zip -d /tmp/x6528-device
 
-          mkdir -p vendor/infinix/X6528
+          DEVICE_ROOT="$(dirname "$(find /tmp/x6528-device -type f -name BoardConfig.mk -print -quit)")"
+          test -n "$DEVICE_ROOT" && test -f "$DEVICE_ROOT/device.mk" || {
+            echo "::error::Downloaded device ZIP does not contain a valid X6528 device tree (BoardConfig.mk/device.mk)."
+            find /tmp/x6528-device -maxdepth 3 -type f | head -80
+            exit 1
+          }
+          cp -a "$DEVICE_ROOT"/. device/infinix/X6528/
+          rm -rf /tmp/x6528-device /tmp/x6528-device.zip
+
           if [ -n "$VENDOR_REPO" ]; then
-            case "$VENDOR_REPO" in
-              *.tar.gz|*.tgz|*.zip|*/releases/download/*)
-                echo "::error::vendor_repo must be a Git repository URL. Put archive URLs in vendor_blobs_url."
-                exit 1
-                ;;
-              *)
-                git clone --depth=1 -b "$VENDOR_BRANCH" "$VENDOR_REPO" vendor/infinix/X6528
-                ;;
-            esac
+            git clone --depth=1 -b "$VENDOR_BRANCH" "$VENDOR_REPO" vendor/infinix/X6528
           fi
 
           if [ -n "$VENDOR_BLOBS_URL" ] && [ ! -d vendor/infinix/X6528/proprietary ]; then
-            curl -fL --retry 5 --retry-delay 3 "$VENDOR_BLOBS_URL" -o /tmp/vendor_blobs.tar.gz
-            tar -xzf /tmp/vendor_blobs.tar.gz -C vendor/infinix/X6528
-            rm -f /tmp/vendor_blobs.tar.gz
+            curl -fL --retry 5 --retry-delay 3 "$VENDOR_BLOBS_URL" -o /tmp/x6528-vendor.tar.gz
+            tar -tzf /tmp/x6528-vendor.tar.gz | head -40
+            tar -xzf /tmp/x6528-vendor.tar.gz -C vendor/infinix/X6528
+            rm -f /tmp/x6528-vendor.tar.gz
           fi
 
-          test -d device/infinix/X6528 || { echo "::error::Device tree was not imported"; exit 1; }
-          test -d vendor/infinix/X6528/proprietary || { echo "::error::Vendor proprietary directory is missing; verify vendor_blobs_url or vendor_repo"; exit 1; }
+          test -f device/infinix/X6528/BoardConfig.mk || {
+            echo "::error::X6528 BoardConfig.mk was not installed at device/infinix/X6528"
+            exit 1
+          }
+          test -d vendor/infinix/X6528/proprietary || {
+            echo "::error::Vendor proprietary directory is missing; verify the vendor release asset structure."
+            find vendor/infinix/X6528 -maxdepth 3 -type d | head -80
+            exit 1
+          }
+          echo "Device tree and vendor blobs imported successfully."
+          du -sh device/infinix/X6528 vendor/infinix/X6528
 
       - name: Pre-flight checks (kernel, modules, VINTF/fstab duplicates)
         working-directory: ${{ env.WORK_DIR }}
