@@ -1,0 +1,180 @@
+name: Build LineageOS 20 (Infinix Hot 40i - X6528)
+
+on:
+  workflow_dispatch:
+    inputs:
+      device_repo:
+        description: "Device tree git URL"
+        required: true
+        default: "https://github.com/SPEEDFIRE7/android_device_infinix_X6528.git"
+      device_branch:
+        description: "Device tree branch"
+        required: true
+        default: "lineage-20"
+      vendor_repo:
+        description: "Vendor tree git URL"
+        required: true
+        default: "https://github.com/SPEEDFIRE7/android_vendor_infinix_X6528.git"
+      vendor_branch:
+        description: "Vendor tree branch"
+        required: true
+        default: "lineage-20"
+      vendor_blobs_url:
+        description: "Optional vendor_blobs.tar.gz URL if blobs are not committed in vendor repo"
+        required: false
+        default: ""
+      build_type:
+        description: "Build variant"
+        required: true
+        type: choice
+        options:
+          - userdebug
+          - user
+          - eng
+        default: userdebug
+      build_target:
+        description: "Build recovery/boot images only (fast check) or full ROM (bacon)"
+        required: true
+        type: choice
+        options:
+          - full_rom
+          - recovery_boot_only
+        default: full_rom
+
+jobs:
+  build:
+    # Replace with your exact Namespace runner label (Ubuntu 22.04, 32 vCPU, 64 GB RAM, >=350 GB disk)
+    runs-on: namespace-profile-32x64
+    timeout-minutes: 360
+
+    env:
+      WORK_DIR: ${{ github.workspace }}/lineage-20
+      USE_CCACHE: "1"
+      CCACHE_EXEC: /usr/bin/ccache
+      CCACHE_DIR: ${{ github.workspace }}/ccache
+      CCACHE_MAXSIZE: 50G
+
+    steps:
+      - name: Check runner resources & disk space
+        run: |
+          nproc
+          free -h
+          df -h
+          mkdir -p "${WORK_DIR}" "${CCACHE_DIR}"
+
+      - name: Install LineageOS 20 build dependencies (Ubuntu 22.04)
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+            git git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev \
+            lib32z1-dev libelf-dev liblz4-tool libncurses5 libncurses5-dev \
+            libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync \
+            schedtool squashfs-tools xsltproc zip zlib1g-dev python-is-python3 \
+            openjdk-11-jdk aria2
+          git lfs install
+          if ! command -v repo >/dev/null 2>&1; then
+            mkdir -p ~/.bin
+            curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o ~/.bin/repo
+            chmod a+x ~/.bin/repo
+            echo "$HOME/.bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Configure git & ccache
+        run: |
+          git config --global user.name "Lineage Builder"
+          git config --global user.email "builder@localhost"
+          git config --global color.ui true
+          ccache -M "${CCACHE_MAXSIZE}"
+          ccache -o compression=true
+
+      - name: Init & sync LineageOS 20 source
+        working-directory: ${{ env.WORK_DIR }}
+        run: |
+          repo init -u https://github.com/LineageOS/android.git -b lineage-20.0 --git-lfs --depth=1
+          repo sync -c -j16 --force-sync --no-clone-bundle --no-tags --fail-fast
+
+      - name: Clone X6528 device & vendor trees
+        working-directory: ${{ env.WORK_DIR }}
+        run: |
+          rm -rf device/infinix/X6528 vendor/infinix/X6528
+          git clone --depth=1 -b "${{ inputs.device_branch }}" "${{ inputs.device_repo }}" device/infinix/X6528
+          git clone --depth=1 -b "${{ inputs.vendor_branch }}" "${{ inputs.vendor_repo }}" vendor/infinix/X6528
+
+          if [ -n "${{ inputs.vendor_blobs_url }}" ] && [ ! -d vendor/infinix/X6528/proprietary ]; then
+            curl -fsSL "${{ inputs.vendor_blobs_url }}" -o /tmp/vendor_blobs.tar.gz
+            tar -xzf /tmp/vendor_blobs.tar.gz -C vendor/infinix/X6528
+            rm -f /tmp/vendor_blobs.tar.gz
+          fi
+
+      - name: Pre-flight checks (kernel, modules, VINTF/fstab duplicates)
+        working-directory: ${{ env.WORK_DIR }}
+        run: |
+          echo "=== Verify prebuilts ==="
+          test -f device/infinix/X6528/prebuilts/kernel
+          test -f device/infinix/X6528/prebuilts/dtb.img
+          test -f device/infinix/X6528/prebuilts/dtbo.img
+          ls -1 device/infinix/X6528/prebuilts/modules/*.ko | wc -l
+
+          echo "=== Verify UFS recovery path ==="
+          grep -q "20200000.ufs" device/infinix/X6528/rootdir/etc/init.recovery.X6528.rc
+
+          echo "=== Check duplicate face-default.xml between Android.bp and Make ==="
+          grep -rn "face-default.xml" device/infinix/X6528 vendor/infinix/X6528 || true
+          if [ -f vendor/infinix/X6528/Android.bp ] && grep -q "face-default.xml" vendor/infinix/X6528/Android.bp; then
+            if grep -q "face-default.xml" vendor/infinix/X6528/X6528-vendor.mk 2>/dev/null; then
+              echo "Removing duplicate face-default.xml from X6528-vendor.mk (already in Android.bp)"
+              sed -i '/face-default\.xml/d' vendor/infinix/X6528/X6528-vendor.mk
+            fi
+          fi
+
+          echo "=== Check duplicate fstab copies ==="
+          grep -rn "fstab\.X6528\|fstab\.enableswap" vendor/infinix/X6528 || true
+
+      - name: Build LineageOS Recovery & boot images (vendor_boot, boot, dtbo)
+        working-directory: ${{ env.WORK_DIR }}
+        run: |
+          set -o pipefail
+          source build/envsetup.sh
+          lunch lineage_X6528-${{ inputs.build_type }}
+          mka -j"$(nproc)" vendorbootimage bootimage dtboimage vbmetaimage 2>&1 | tee "${{ github.workspace }}/build-recovery.log"
+
+      - name: Build full LineageOS 20 ROM (bacon)
+        if: ${{ inputs.build_target == 'full_rom' }}
+        working-directory: ${{ env.WORK_DIR }}
+        run: |
+          set -o pipefail
+          source build/envsetup.sh
+          lunch lineage_X6528-${{ inputs.build_type }}
+          mka -j"$(nproc)" bacon 2>&1 | tee "${{ github.workspace }}/build-bacon.log"
+
+      - name: Collect build outputs
+        if: always()
+        working-directory: ${{ env.WORK_DIR }}
+        run: |
+          mkdir -p "${{ github.workspace }}/release-artifacts"
+          OUT="out/target/product/X6528"
+          for f in \
+            "$OUT"/lineage-20.0-*.zip \
+            "$OUT"/lineage-20.0-*.zip.sha256sum \
+            "$OUT"/boot.img \
+            "$OUT"/vendor_boot.img \
+            "$OUT"/dtbo.img \
+            "$OUT"/vbmeta.img \
+            "$OUT"/vbmeta_system.img \
+            "$OUT"/vbmeta_vendor.img \
+            "$OUT"/super_empty.img \
+            "$OUT"/error.log \
+            "${{ github.workspace }}/build-recovery.log" \
+            "${{ github.workspace }}/build-bacon.log"; do
+            [ -e "$f" ] && cp -v "$f" "${{ github.workspace }}/release-artifacts/"
+          done
+          ls -lh "${{ github.workspace }}/release-artifacts/"
+
+      - name: Upload ROM, Recovery & Build Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lineage20-X6528-${{ inputs.build_type }}-${{ github.run_number }}
+          path: ${{ github.workspace }}/release-artifacts/*
+          retention-days: 14
