@@ -1,0 +1,81 @@
+name: Import Pixeldrain Source
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  import-source:
+    runs-on: namespace-profile-speed
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Download source from Pixeldrain
+        shell: bash
+        run: |
+          set -euo pipefail
+          PIXELDRAIN_ID="2EJe7gZq"
+          curl -fL --retry 5 --retry-delay 3 \
+            "https://pixeldrain.com/api/file/${PIXELDRAIN_ID}" \
+            -o "${RUNNER_TEMP}/pixeldrain-source"
+          echo "Downloaded archive:"
+          ls -lh "${RUNNER_TEMP}/pixeldrain-source"
+          file "${RUNNER_TEMP}/pixeldrain-source"
+
+      - name: Extract source
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full
+          mkdir -p "${RUNNER_TEMP}/pixeldrain-extracted"
+          7z x -y "${RUNNER_TEMP}/pixeldrain-source" \
+            -o"${RUNNER_TEMP}/pixeldrain-extracted"
+          if [ -z "$(find "${RUNNER_TEMP}/pixeldrain-extracted" -mindepth 1 -print -quit)" ]; then
+            echo "::error::The Pixeldrain archive extracted no files."
+            exit 1
+          fi
+          echo "Extracted source:"
+          du -sh "${RUNNER_TEMP}/pixeldrain-extracted"
+          find "${RUNNER_TEMP}/pixeldrain-extracted" -maxdepth 2 -type f | head -80
+
+      - name: Copy source into repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          rsync -a "${RUNNER_TEMP}/pixeldrain-extracted/" "${GITHUB_WORKSPACE}/"
+          git status --short
+
+      - name: Commit and push source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # GitHub rejects ordinary Git files larger than 100 MB.
+          oversized="$(find . -type f -not -path './.git/*' -size +100M -print)"
+          if [ -n "$oversized" ]; then
+            echo "::error::These files exceed GitHub's 100 MB limit. Configure Git LFS before importing:"
+            echo "$oversized"
+            exit 1
+          fi
+
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No source changes to commit."
+            exit 0
+          fi
+
+          git commit -m "Import source from Pixeldrain"
+          git push origin HEAD:main
