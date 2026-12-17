@@ -43,7 +43,6 @@ on:
 
 jobs:
   build:
-    # Namespace 32 vCPU / 64 GB RAM runner
     runs-on: namespace-profile-speed
     timeout-minutes: 360
 
@@ -113,7 +112,7 @@ jobs:
           DEVICE_ROOT="$(dirname "$(find /tmp/x6528-device -type f -name BoardConfig.mk -print -quit)")"
           test -n "$DEVICE_ROOT" && test -f "$DEVICE_ROOT/device.mk" || {
             echo "::error::Downloaded device ZIP does not contain a valid X6528 device tree (BoardConfig.mk/device.mk)."
-            find /tmp/x6528-device -maxdepth 3 -type f | head -80
+            find /tmp/x6528-device -maxdepth 3 -type f -print | sed -n '1,80p'
             exit 1
           }
           cp -a "$DEVICE_ROOT"/. device/infinix/X6528/
@@ -125,9 +124,15 @@ jobs:
 
           if [ -n "$VENDOR_BLOBS_URL" ] && [ ! -d vendor/infinix/X6528/proprietary ]; then
             curl -fL --retry 5 --retry-delay 3 "$VENDOR_BLOBS_URL" -o /tmp/x6528-vendor.tar.gz
-            tar -tzf /tmp/x6528-vendor.tar.gz | head -40
+
+            # Do not pipe tar into head while pipefail is enabled:
+            # head closes the pipe early and tar exits with SIGPIPE (exit 2).
+            tar -tzf /tmp/x6528-vendor.tar.gz > /tmp/x6528-vendor-file-list.txt
+            echo "Vendor archive contents (first 40 entries):"
+            sed -n '1,40p' /tmp/x6528-vendor-file-list.txt
+
             tar -xzf /tmp/x6528-vendor.tar.gz -C vendor/infinix/X6528
-            rm -f /tmp/x6528-vendor.tar.gz
+            rm -f /tmp/x6528-vendor.tar.gz /tmp/x6528-vendor-file-list.txt
           fi
 
           test -f device/infinix/X6528/BoardConfig.mk || {
@@ -136,7 +141,7 @@ jobs:
           }
           test -d vendor/infinix/X6528/proprietary || {
             echo "::error::Vendor proprietary directory is missing; verify the vendor release asset structure."
-            find vendor/infinix/X6528 -maxdepth 3 -type d | head -80
+            find vendor/infinix/X6528 -maxdepth 3 -type d -print | sed -n '1,80p'
             exit 1
           }
           echo "Device tree and vendor blobs imported successfully."
